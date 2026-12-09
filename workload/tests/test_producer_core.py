@@ -457,3 +457,96 @@ def test_the_descriptor_queue_keeps_its_last_slots_for_the_6fps_grid():
     assert not producer.descriptors_admit(10, depth), "full outright: the grid frame is lost too"
     assert not producer.descriptors_admit(10, depth + 1)
     assert producer.descriptors_admit(3, 0, depth=4, reserve=1) and not producer.descriptors_admit(3, 3, depth=4, reserve=1)
+
+
+def test_the_descriptor_queue_holds_about_a_second_of_frames():
+    # A full queue is how late its newest frame leaves, and every row
+    # after it: the bound keeps a stage that falls behind short of frames
+    # rather than seconds behind the stream. A little over a second holds
+    # the bunches the pose decisions release (a bridge is at most a third
+    # of a second of frames), and the grid keeps a second of its own.
+    import producer
+
+    depth, reserve = producer.DESCRIPTORS_QUEUE_DEPTH, producer.DESCRIPTORS_GRID_RESERVE
+    assert 1.0 <= depth / producer.FPS <= 1.5
+    assert depth - reserve >= producer.FPS, "a second of 30 fps frames before any is refused"
+    assert reserve == producer.FPS // producer.FRAMES_PER_POSE, "and a second of the 6 fps grid after"
+    assert depth - reserve >= 2 * int(0.35 * producer.FPS + 1), "room for two bridged bunches"
+
+
+def test_the_observer_reports_how_far_behind_the_stream_it_runs():
+    class Step:
+        def step(self, row, image):
+            return None, None
+
+    sent = []
+    session = Session.__new__(Session)
+    session.telemetry = Telemetry()
+    session.descriptors = Step()
+    session._to_analysis = sent.append
+    session.stream_at_s = None
+    session._observe([({"frame": 3, "atS": 0.1, "keypoints": None}, None)])
+    assert "descriptorsLagS" not in session.telemetry.snapshot()["gauges"]
+    session.stream_at_s = 2.5
+    session._observe([({"frame": 60, "atS": 2.0, "keypoints": None}, None)])
+    snapshot = session.telemetry.snapshot()
+    assert snapshot["gauges"]["descriptorsLagS"] == 0.5
+    assert snapshot["stagesMs"]["descriptors"]["n"] == 2
+    assert [m["frame"] for m in sent] == [3, 60] and sent[1]["fast"] is None
+
+
+def test_the_observer_hands_over_what_is_waiting_in_one_batch():
+    """A frame alone goes alone. Frames that piled up while the thread
+    waited go together, up to a batch, in the order they were decided, and
+    each still leaves as its own `frame` message with its own lag."""
+    import queue as queues
+
+    import producer
+
+    class Steps:
+        def __init__(self):
+            self.batches = []
+
+        def steps(self, frames):
+            self.batches.append([row["frame"] for row, _ in frames])
+            return [(None, None)] * len(frames)
+
+    sent = []
+    session = Session.__new__(Session)
+    session.telemetry = Telemetry()
+    session.descriptors = Steps()
+    session._to_analysis = sent.append
+    session.stream_at_s = 4.0
+    work: queues.Queue = queues.Queue()
+    count = producer.DESCRIPTORS_BATCH + 3
+    for frame in range(count):
+        work.put(({"frame": frame, "atS": round(frame / 30.0, 4), "keypoints": None}, None))
+    work.put(None)
+    session._observe_loop(work)
+    assert session.descriptors.batches == [list(range(producer.DESCRIPTORS_BATCH)),
+                                           list(range(producer.DESCRIPTORS_BATCH, count))]
+    assert [m["frame"] for m in sent] == list(range(count))
+    snapshot = session.telemetry.snapshot()
+    assert snapshot["stagesMs"]["descriptors"]["n"] == count
+    assert snapshot["gauges"]["descriptorsBatch"] == 3
+    assert snapshot["gauges"]["descriptorsLagS"] == round(4.0 - (count - 1) / 30.0, 3)
+    # One at a time when nothing else is waiting, and a batch that fails is
+    # counted by its frames and survived.
+    session.descriptors = Steps()
+    alone: queues.Queue = queues.Queue()
+    alone.put(({"frame": 99, "atS": 3.3, "keypoints": None}, None))
+    alone.put(None)
+    session._observe_loop(alone)
+    assert session.descriptors.batches == [[99]]
+
+    class Broken:
+        def steps(self, frames):
+            raise RuntimeError("no")
+
+    session.descriptors = Broken()
+    again: queues.Queue = queues.Queue()
+    for frame in (1, 2):
+        again.put(({"frame": frame, "atS": frame / 30.0, "keypoints": None}, None))
+    again.put(None)
+    session._observe_loop(again)
+    assert session.telemetry.snapshot()["counters"]["descriptorErrors"] == 2

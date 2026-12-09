@@ -116,6 +116,16 @@ def test_a_waiting_tile_draws_its_word_when_it_has_one_and_a_bar_when_it_does_no
     assert _render({**clench, "value": "Calibrating", "state": "calibrating"}) != _render({**clench, "value": "Calibrating", "state": "ready"}), "dim while calibrating, tinted once ready"
     # The state travels through the sanitizer as a word of its own.
     assert sanitize_state({"tiles": [{"key": "clench", "value": "Ready", "state": "ready"}]})["tiles"][0]["state"] == "ready"
+    # Words in the place of a value the trainer could not be given: dim, in
+    # the word font, neither the tinted number nor the tinted word.
+    words = "Can't read"
+    unreadable = _render({**clench, "value": words, "state": "unreadable"})
+    assert unreadable != _render({**clench, "value": words, "state": "live"}), "not a number"
+    assert unreadable != _render({**clench, "value": words, "state": "ready"}), "not in the tint"
+    assert unreadable == _render({**clench, "value": words, "state": "calibrating"}), "dim, as a wait's word is"
+    assert unreadable != bar
+    assert sanitize_state({"tiles": [{"key": "clench", "value": words, "state": "unreadable"}]})["tiles"][0] == {
+        "key": "clench", "label": "", "value": words, "unit": "", "detail": None, "state": "unreadable"}
 
 
 def test_no_audience_is_drawn_whatever_an_older_trainer_sends():

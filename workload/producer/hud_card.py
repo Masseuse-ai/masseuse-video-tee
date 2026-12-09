@@ -294,14 +294,18 @@ class HudCard:
             # A tile still calibrating shows a bar where its value will be,
             # unless the trainer sent a word for the wait (the clench tile's
             # `Calibrating`), which is drawn dim in the word font; a tile
-            # that is `ready` for its first number draws its word in the tint.
+            # that is `ready` for its first number draws its word in the
+            # tint; one that is `unreadable` (the trainer has words in the
+            # place of a value it could not be given) draws them dim.
             waiting = tile["state"] == "calibrating"
+            unreadable = tile["state"] == "unreadable"
             if waiting and tile["value"] in ("", EMPTY_VALUE):
                 draw.fill_rect((tx, y0 + 30, tx + 56, y0 + 44), 4, TRACK)
                 continue
-            if waiting:
+            if waiting or unreadable:
                 colour = BONE_DIM
-            word = tile["key"] == "posture" or waiting or tile["state"] == "ready"
+            word = (tile["key"] == "posture" or waiting or unreadable
+                    or tile["state"] == "ready")
             font = self._fonts["word"] if word else self._fonts["value"]
             value_y = y0 + 26 if word else y0 + 22
             draw.text((tx, value_y), tile["value"], font=font, fill=colour)

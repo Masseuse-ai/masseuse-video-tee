@@ -323,6 +323,63 @@ def test_the_lone_face_view_carries_the_detectors_people_count(monkeypatch, tmp_
     assert rows[10]["people"] == 2 and rows[10]["identityUnresolved"] is True
 
 
+class CountingDescriptors:
+    """The descriptor process's surface as the session uses it."""
+
+    def __init__(self, calls: list, reset_error: Exception | None = None):
+        self.calls = calls
+        self.reset_error = reset_error
+
+    def steps(self, frames):
+        self.calls.append(("steps", [row["frame"] for row, _ in frames]))
+        return [(None, None)] * len(frames)
+
+    def reset(self):
+        self.calls.append(("reset",))
+        if self.reset_error is not None:
+            raise self.reset_error
+
+
+def test_the_run_ends_with_the_descriptor_process_reset(monkeypatch, tmp_path, capsys):
+    """The descriptor process outlives the run. What its worker kept for
+    the next pair goes once the run's last frame is measured, not when
+    another run begins; a reset that fails is said and the run still ends
+    with its summary."""
+    calls: list = []
+    monkeypatch.setattr(producer, "acquire_descriptors",
+                        lambda telemetry: CountingDescriptors(calls))
+    session, _pose, link = run_session(monkeypatch, tmp_path)
+    measured = [frame for call in calls if call[0] == "steps" for frame in call[1]]
+    assert measured == [m["frame"] for m in link.sent if m["kind"] == "frame"]
+    assert measured == [0, 1, 2]
+    assert calls[-1] == ("reset",) and calls.count(("reset",)) == 1
+    assert session.summary is not None
+
+    calls.clear()
+    monkeypatch.setattr(
+        producer, "acquire_descriptors",
+        lambda telemetry: CountingDescriptors(calls, RuntimeError("gone")))
+    session, _pose, link = run_session(monkeypatch, tmp_path)
+    assert calls[-1] == ("reset",) and session.summary is not None
+    assert "reset at the run's end failed" in capsys.readouterr().out
+
+
+def test_a_lone_face_view_asks_for_no_descriptor_process(monkeypatch, tmp_path):
+    """No body, no descriptors: the process is neither started nor reset
+    for a session that reads the face alone."""
+    def refuse(telemetry):
+        raise AssertionError("a lone face view asked for the descriptor process")
+
+    monkeypatch.setattr(producer, "acquire_descriptors", refuse)
+    grid = [(i, i / 30) for i in range(12)]
+    session, _pose, link = run_session(
+        monkeypatch, tmp_path, pose_fps=9.0, face_stream="", audio_stream=BODY_URL,
+        views=["face"], scripts={BODY_URL: grid})
+    assert session.descriptors is None
+    assert not any(m["kind"] == "frame" for m in link.sent)
+    assert session.summary is not None
+
+
 def test_one_view_without_a_face_stream(monkeypatch, tmp_path):
     session, pose, link = run_session(monkeypatch, tmp_path, face_stream="",
                                       audio_stream="")
