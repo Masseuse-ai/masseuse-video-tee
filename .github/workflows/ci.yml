@@ -40,8 +40,11 @@ jobs:
     # stream-reader (workload/reader): the reader the producer decodes a
     # live stream through, keeping each frame's sender time. Its tests
     # encode a test pattern with the runner's ffmpeg and read it back
-    # through an in-process RTSP server.
-    runs-on: ubuntu-latest
+    # through an in-process RTSP server. The runner is the release image's
+    # Ubuntu (ubuntu:24.04, workload/Dockerfile), so the ffmpeg under test
+    # is the one the image ships: the tests state the decode pipeline's
+    # delay in frames, and a later ffmpeg schedules that pipeline otherwise.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: workload/reader
