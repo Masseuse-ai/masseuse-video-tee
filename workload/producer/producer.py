@@ -1,9 +1,12 @@
 """The producer: a media stream in, keypoints, descriptors and labels out.
 
-This process is the only one in the enclave that holds a decoded frame or
-an audio sample. One ffmpeg decode at 30fps yuv420p feeds everything
-visual: the Y plane is what the regional motion descriptors are measured
-on, and the frames on the pose cadence (--pose-fps, 9 by default: the grid
+This process is the only one in the enclave that holds an audio sample,
+and with one child of its own the only one that holds a decoded frame: the
+regional motion descriptors are measured in a process the producer starts
+for that alone (workload/pixel/descriptor_process.py), which is handed
+each frame's luma over a pipe and hands back numbers. One ffmpeg decode at
+30fps yuv420p feeds everything visual: the Y plane is what the regional
+motion descriptors are measured on, and the frames on the pose cadence (--pose-fps, 9 by default: the grid
 slot nearest each ninth of a second, CadencePicker) are converted to RGB
 for the pose worker (RT-DETRv4 person detection, then Sapiens2-1B
 keypoints). Pose runs in its own thread behind a bounded queue; a stalled
@@ -20,10 +23,10 @@ vocalization labels with level, pitch and each second's spectral shape and
 sends those numbers over the same socket; with --beats as well a second
 AudioSet tagger's class scores and window embedding over each of its
 trailing windows, once a second (workload/audio/beats.py). Frames go
-no further than this file and the overlay renderer,
-which draws the view returned to the same user's phone (the picture, with
-the keypoints when the phone asks); samples go no further than the audio
-stage.
+no further than this file, the descriptor process and the overlay
+renderer, which draws the view returned to the same user's phone (the
+picture, with the keypoints when the phone asks); samples go no further
+than the audio stage.
 
 Two run shapes, one binary:
 
@@ -74,6 +77,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pixel"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analysis_link import open_link  # noqa: E402
+from descriptor_process import MAX_BATCH as DESCRIPTORS_BATCH  # noqa: E402
+from descriptor_process import DescriptorProcess  # noqa: E402
 from audio_stage import TAGGER_WINDOWS_S, AudioSource, AudioStage  # noqa: E402
 from cadence import CadencePicker, FreshPicker  # noqa: E402
 from camlink_gateway import (CamlinkGateway, GatewayError,  # noqa: E402
@@ -83,7 +88,7 @@ from external_source import FACE_EXTERNAL_PATH, ExternalSource, SourceError  # n
 from hud_card import HudCard  # noqa: E402
 from share import Share, ShareError  # noqa: E402
 from live_pose import GpuPose, SideloadPose, prefetch_model_store  # noqa: E402
-from motion import FRAMES_PER_POSE, DescriptorWorker, RowAssembler  # noqa: E402
+from motion import FRAMES_PER_POSE, RowAssembler  # noqa: E402
 from overlay import (DEFAULT_OVERLAY, OVERLAYS, build_renderer,  # noqa: E402
                      parse_overlay, parse_renditions)
 from record import DEFAULT_PART_S, Record, RecordKeeper  # noqa: E402
@@ -175,15 +180,22 @@ def mounted_path(candidate: str) -> str | None:
 
 PENDING_CAP = 256
 # Decided frames waiting for the descriptors thread; ~8 MB of 4K luma each.
-DESCRIPTORS_QUEUE_DEPTH = 128
+# A little over a second of them. The queue is there for the bunches the
+# decisions arrive in (each pose row released frees the frames under it),
+# not to bank a backlog: a frame leaves a full queue a queue's length
+# late, and every row behind it as late again, so a stage that cannot
+# keep up is better short of frames than behind the stream. At 128 a full
+# queue was four seconds of the session.
+DESCRIPTORS_QUEUE_DEPTH = 36
 # The last slots of that queue are kept for frames on the 6 fps grid
 # (every FRAMES_PER_POSE-th frame, motion.py): the slow descriptor needs
 # both frames of its pair, so a dropped grid frame costs two slow rows,
 # and the analysis's state path is laid out on that grid. Under load the
 # 30 fps path thins first; the 6 fps series stays whole until the queue
 # is full outright. 2026-09-16 half of all frames' descriptors were
-# dropped and the 6 fps series arrived at a fifth of its density.
-DESCRIPTORS_GRID_RESERVE = 24
+# dropped and the 6 fps series arrived at a fifth of its density. Six
+# slots: a second of the grid.
+DESCRIPTORS_GRID_RESERVE = 6
 
 
 def descriptors_admit(frame: int, queued: int,
@@ -811,6 +823,28 @@ def acquire_gpu_pose(args, telemetry: Telemetry) -> GpuPose:
         return pose
 
 
+# The descriptor arithmetic's process (workload/pixel/descriptor_process.py)
+# is process-wide too: started once, at the warm-up or with the first
+# session, and handed to each session with its worker reset, so no frame
+# pair or fitted axis of one session is there for the next.
+_DESCRIPTORS_LOCK = threading.Lock()
+_DESCRIPTORS: dict = {"process": None}
+
+
+def acquire_descriptors(telemetry: Telemetry) -> DescriptorProcess:
+    with _DESCRIPTORS_LOCK:
+        process = _DESCRIPTORS["process"]
+        if process is None:
+            started = time.monotonic()
+            process = DescriptorProcess(telemetry=telemetry)
+            telemetry.boot_phase("descriptorsReady", started)
+            _DESCRIPTORS["process"] = process
+        else:
+            process.telemetry = telemetry
+            process.reset()
+        return process
+
+
 def gpu_pose_state() -> str:
     """What a /produce arriving now will find: "ready" when the process-wide
     pose is booted and nobody is mid-boot, "booting" otherwise (a cold
@@ -1104,7 +1138,10 @@ class Session:
         bridge_s = max(0.35, 1.3 * self.picker.interval_s)
         self.assembler = RowAssembler(FPS, bridge_s=bridge_s)
         self.assembler_lock = threading.Lock()
-        self.descriptors = DescriptorWorker()
+        # The descriptor arithmetic, in its own process (a lone face view
+        # has no body to measure, and asks for none).
+        self.descriptors = (None if self.face_only
+                            else acquire_descriptors(telemetry))
         self.run_name = getattr(args, "run", "") or ""
         # A leased session's record (record.py): the lease named the
         # prefix, the slot's tee-env the bucket; every stream goes there
@@ -1539,31 +1576,58 @@ class Session:
         self.telemetry.gauge("e2eLagS", wall - at_s)
         self.telemetry.gauge("descriptorsQueued", queued)
 
-    def _observe(self, row: dict, gray_row: np.ndarray) -> None:
-        """One decided frame through the descriptors and over the socket.
-        Runs on the descriptors thread; the last place this frame's pixels
-        are read."""
-        with self.telemetry.time_stage("descriptors"):
-            fast, slow = self.descriptors.step(row, gray_row)
-        self._to_analysis({
-            "kind": "frame",
-            "frame": row["frame"],
-            "atS": row["atS"],
-            "keypoints": row.get("keypoints"),
-            "fast": fast.as_json() if fast is not None else None,
-            "slow": slow.as_json() if slow is not None else None,
-        })
+    def _observe(self, frames: list) -> None:
+        """Decided frames, in order, through the descriptors and over the
+        socket: each a `(row, luma)`. Runs on the descriptors thread, which
+        hands them to the descriptor process (the last place a frame's
+        pixels are read) and waits for their numbers."""
+        started = time.monotonic()
+        steps = getattr(self.descriptors, "steps", None)
+        measured = (steps(frames) if steps is not None
+                    else [self.descriptors.step(row, gray) for row, gray in frames])
+        each = (time.monotonic() - started) / len(frames)
+        self.telemetry.gauge("descriptorsBatch", len(frames))
+        for (row, _), (fast, slow) in zip(frames, measured):
+            self.telemetry.observe("descriptors", each)
+            # How far behind the newest decoded frame this one's
+            # descriptors leave: the wait in the queue and the stage's own
+            # time.
+            if self.stream_at_s is not None:
+                self.telemetry.gauge(
+                    "descriptorsLagS",
+                    round(self.stream_at_s - float(row["atS"]), 3))
+            self._to_analysis({
+                "kind": "frame",
+                "frame": row["frame"],
+                "atS": row["atS"],
+                "keypoints": row.get("keypoints"),
+                "fast": fast.as_json() if fast is not None else None,
+                "slow": slow.as_json() if slow is not None else None,
+            })
 
     def _observe_loop(self, work: queue.Queue) -> None:
-        while True:
-            item = work.get()
-            if item is None:
-                return
+        ended = False
+        while not ended:
+            frames = [work.get()]
+            # Whatever else is waiting goes with it, up to a batch: one
+            # write to the descriptor process and one reply, so a thread
+            # that had to wait its turn finds its backlog no dearer than
+            # one frame.
+            while frames[-1] is not None and len(frames) < DESCRIPTORS_BATCH:
+                try:
+                    frames.append(work.get_nowait())
+                except queue.Empty:
+                    break
+            if frames[-1] is None:
+                ended = True
+                frames.pop()
+            if not frames:
+                continue
             try:
-                self._observe(*item)
+                self._observe(frames)
             except Exception as error:  # noqa: BLE001 - said aloud, survived
-                self.telemetry.count("descriptorErrors")
-                print(f"descriptors failed at {item[0]['atS']}s: {error!r}",
+                self.telemetry.count("descriptorErrors", len(frames))
+                print(f"descriptors failed at {frames[0][0]['atS']}s: {error!r}",
                       flush=True)
 
     def views(self) -> dict:
@@ -1812,6 +1876,16 @@ class Session:
                 work.put((row, gray_row))
             work.put(None)
             observer.join()
+            if self.descriptors is not None:
+                # The run's last frame is measured. The descriptor process
+                # outlives the run, so what its worker kept for the next
+                # pair (the patches warped from the frame before) is
+                # dropped now, not when another run begins.
+                try:
+                    self.descriptors.reset()
+                except Exception as error:  # noqa: BLE001 - said aloud; the next run resets again
+                    print(f"descriptors: reset at the run's end failed ({error!r})",
+                          flush=True)
             # Every frame is over the socket; the analysis flushes, answers
             # with its summary (its last readings may still arrive while it
             # does), and the link closes.
@@ -2315,6 +2389,13 @@ def build_server(args, telemetry: Telemetry,
 
         def warm() -> None:
             with teardown.working():
+                try:
+                    # The descriptor process first: a moment's work, and
+                    # up before the first session asks for it.
+                    acquire_descriptors(telemetry)
+                except Exception as error:  # noqa: BLE001 - the session starts its own
+                    print(f"warmup: descriptor process not started ({error!r})",
+                          flush=True)
                 try:
                     acquire_gpu_pose(args, telemetry)
                 except Exception as error:  # noqa: BLE001

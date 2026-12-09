@@ -32,7 +32,8 @@ Three pieces:
                      0.033 s pair and one over a 0.167 s pair are different
                      measurements and the analysis wants both. The slow
                      pair's cadence is its own (FRAMES_PER_POSE), not the
-                     keypoint model's.
+                     keypoint model's. The producer runs the worker in a
+                     child process of its own (`descriptor_process.py`).
 
 Units: lengths are in hip widths (the distance between the hip keypoints,
 so the descriptors are independent of camera distance), flow in canonical
@@ -859,7 +860,9 @@ def describe(patch: np.ndarray, previous: np.ndarray | None,
              midline_offset: float = MIDLINE_OFFSET,
              at_s: float = 0.0,
              midline_valley: tuple[float, float, float, float] | None = None,
-             midline_axis: MidlineAxis | None = None) -> StripDescriptor:
+             midline_axis: MidlineAxis | None = None,
+             flow: np.ndarray | None = None,
+             control_flow: np.ndarray | None = None) -> StripDescriptor:
     """Every strip statistic for one frame, from one warp.
 
     `previous` is the preceding frame's strip, or None when the pair is not
@@ -870,6 +873,11 @@ def describe(patch: np.ndarray, previous: np.ndarray | None,
     `midline_axis` come from a `MidlineTracker` fed the same strip and its
     sharp counterpart; they are carried, not computed here, because the axis
     is a running property of the stream rather than of one frame.
+
+    `flow` and `control_flow` are the two flow fields when the caller has
+    already measured them (`flow_between(previous, patch)` and
+    `flow_between(previous_control, control)`: `DescriptorWorker` measures a
+    frame's fields side by side); without them they are measured here.
     """
     left, right = halves(midline_offset)
     values = {
@@ -895,7 +903,8 @@ def describe(patch: np.ndarray, previous: np.ndarray | None,
     control_rigid = None
     half_flow = None
     if previous is not None and previous.shape == patch.shape:
-        flow = flow_between(previous, patch)
+        if flow is None:
+            flow = flow_between(previous, patch)
         window = Window(*STRAIN_WINDOW)
         strain = (
             axial_strain(flow, window, left),
@@ -905,8 +914,9 @@ def describe(patch: np.ndarray, previous: np.ndarray | None,
         half_flow = half_means(flow, window, midline_offset)
         if (control is not None and previous_control is not None
                 and previous_control.shape == control.shape):
-            control_rigid = rigid_split(flow_between(previous_control, control),
-                                        midline_offset)
+            if control_flow is None:
+                control_flow = flow_between(previous_control, control)
+            control_rigid = rigid_split(control_flow, midline_offset)
     return StripDescriptor(at_s=at_s, profile_range=values, control=controls,
                            axial_strain=strain, rigid=rigid,
                            control_rigid=control_rigid, half_flow=half_flow,
@@ -943,6 +953,42 @@ class _PairState:
         self.midline = MidlineTracker(fps)
 
 
+# The flow fields of one frame are independent of one another: three per
+# cadence (the hip region's, the strip's and the control strip's), six on a
+# frame of the 6 fps grid. They are measured side by side on this many
+# threads; the flow itself runs outside the interpreter's lock.
+FLOW_THREADS = 6
+
+
+@dataclass
+class _Warps:
+    """One frame's canonical patches: a property of the frame and its pose
+    row alone, so both cadences measure on the same four."""
+
+    patch: np.ndarray       # the hip region, PATCH x PATCH
+    strip: np.ndarray       # the axial strip, blurred
+    sharp: np.ndarray       # the same strip lightly blurred, for the valley
+    control: np.ndarray     # the strip slid onto the support surface
+
+
+@dataclass
+class _Pending:
+    """One cadence's measurement of a frame, before its flow fields."""
+
+    at_s: float
+    warps: _Warps
+    previous_patch: np.ndarray
+    previous_strip: np.ndarray
+    previous_control: np.ndarray
+    valley: tuple[float, float, float, float] | None
+    axis: MidlineAxis | None
+
+
+def region_flow(previous: np.ndarray, current: np.ndarray) -> np.ndarray:
+    """Dense optical flow between two hip-region patches."""
+    return cv2.calcOpticalFlowFarneback(previous, current, None, *FLOW_PARAMS)
+
+
 class DescriptorWorker:
     """The per-pair arithmetic, held open across a stream.
 
@@ -950,50 +996,116 @@ class DescriptorWorker:
     30 fps sample (or None while the pair is not consecutive) plus, on the
     6 fps grid, the 6 fps-pair sample. Consecutiveness is judged in each
     cadence's own frame numbering.
+
+    A frame's patches are warped once and read by both cadences, and its
+    flow fields are measured side by side (FLOW_THREADS); the numbers are
+    those of measuring each cadence by itself, one field after another.
     """
 
-    def __init__(self):
+    def __init__(self, flow_threads: int = FLOW_THREADS):
+        self.flow_threads = max(1, int(flow_threads))
+        self._pool = None
+        self.reset()
+
+    def reset(self) -> None:
+        """A new stream: no previous frame, no fitted valley axis."""
         self.fast = _PairState(30.0)
         self.slow = _PairState(30.0 / FRAMES_PER_POSE)
 
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
+
     @staticmethod
-    def _measure(state: _PairState, row: dict, image: np.ndarray,
-                 stride: int) -> MotionSample | None:
+    def _warp(row: dict, image: np.ndarray | None) -> _Warps | None:
         frame = frame_of(row)
         if frame is None or image is None:
+            return None
+        return _Warps(
+            patch=region_patch(image, frame),
+            strip=strip(image, frame),
+            # The same strip lightly blurred, for the valley between the halves.
+            sharp=strip(image, frame, smooth_hip_widths=VALLEY_SHARP_HIP_WIDTHS),
+            control=strip(image, frame, lateral_offset=CONTROL_LATERAL),
+        )
+
+    @staticmethod
+    def _begin(state: _PairState, row: dict, warps: _Warps | None,
+               stride: int) -> _Pending | None:
+        """One cadence's turn at a frame: the valley, whether the pair is
+        consecutive, and the state moved on. The pair's flow fields are
+        still to be measured (`_finish`)."""
+        if warps is None:
             state.frame = -(10 ** 9)
             state.patch = state.strip = state.control = None
             return None
-        patch = region_patch(image, frame)
-        current = strip(image, frame)
-        # The same strip lightly blurred, for the valley between the halves.
-        sharp = strip(image, frame, smooth_hip_widths=VALLEY_SHARP_HIP_WIDTHS)
-        valley, axis = state.midline.update(current, sharp)
-        control = strip(image, frame, lateral_offset=CONTROL_LATERAL)
-        sample = None
+        valley, axis = state.midline.update(warps.strip, warps.sharp)
+        pending = None
         if state.patch is not None and row["frame"] == state.frame + stride:
-            registered = cv2.calcOpticalFlowFarneback(
-                state.patch, patch, None, *FLOW_PARAMS,
-            )
-            sample = MotionSample(
-                at_s=float(row["atS"]),
-                strip=describe(
-                    current, state.strip, control=control,
-                    previous_control=state.control,
-                    at_s=float(row["atS"]),
-                    midline_valley=valley, midline_axis=axis,
-                ),
-                region_axial_flow=float(registered[..., 1].mean()),
+            pending = _Pending(
+                at_s=float(row["atS"]), warps=warps,
+                previous_patch=state.patch, previous_strip=state.strip,
+                previous_control=state.control, valley=valley, axis=axis,
             )
         state.frame = row["frame"]
-        state.patch, state.strip, state.control = patch, current, control
-        return sample
+        state.patch, state.strip, state.control = (
+            warps.patch, warps.strip, warps.control)
+        return pending
 
-    def step(self, row: dict, image: np.ndarray
+    def _flows(self, jobs: list) -> list[np.ndarray]:
+        """Each job's flow field, in order. One job, or one thread, is
+        measured here; more are measured side by side."""
+        if len(jobs) <= 1 or self.flow_threads <= 1:
+            return [measure(previous, current)
+                    for measure, previous, current in jobs]
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(
+                max_workers=self.flow_threads, thread_name_prefix="flow")
+        futures = [self._pool.submit(measure, previous, current)
+                   for measure, previous, current in jobs[1:]]
+        measure, previous, current = jobs[0]
+        first = measure(previous, current)
+        return [first] + [future.result() for future in futures]
+
+    @staticmethod
+    def _finish(pending: _Pending, registered: np.ndarray, flow: np.ndarray,
+                control_flow: np.ndarray) -> MotionSample:
+        warps = pending.warps
+        return MotionSample(
+            at_s=pending.at_s,
+            strip=describe(
+                warps.strip, pending.previous_strip, control=warps.control,
+                previous_control=pending.previous_control,
+                at_s=pending.at_s,
+                midline_valley=pending.valley, midline_axis=pending.axis,
+                flow=flow, control_flow=control_flow,
+            ),
+            region_axial_flow=float(registered[..., 1].mean()),
+        )
+
+    def step(self, row: dict, image: np.ndarray | None
              ) -> tuple[MotionSample | None, MotionSample | None]:
-        fast = self._measure(self.fast, row, image, stride=1)
-        slow = None
+        warps = self._warp(row, image)
+        pendings = [self._begin(self.fast, row, warps, stride=1)]
         if row["frame"] % FRAMES_PER_POSE == 0:
-            slow = self._measure(self.slow, row, image,
-                                 stride=FRAMES_PER_POSE)
-        return fast, slow
+            pendings.append(self._begin(self.slow, row, warps,
+                                        stride=FRAMES_PER_POSE))
+        jobs = []
+        for pending in pendings:
+            if pending is None:
+                continue
+            jobs.append((region_flow, pending.previous_patch,
+                         pending.warps.patch))
+            jobs.append((flow_between, pending.previous_strip,
+                         pending.warps.strip))
+            jobs.append((flow_between, pending.previous_control,
+                         pending.warps.control))
+        fields = iter(self._flows(jobs))
+        samples = [
+            None if pending is None
+            else self._finish(pending, next(fields), next(fields), next(fields))
+            for pending in pendings
+        ]
+        return samples[0], (samples[1] if len(samples) > 1 else None)

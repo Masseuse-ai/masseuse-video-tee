@@ -10,7 +10,13 @@ user's media:
   pitch, measures the spectral shape of each second, and scores it once a
   second with a second AudioSet tagger over two trailing windows
   (`workload/audio/`). Every line that reads a frame or an audio sample is
-  in this repository.
+  in this repository. The descriptors are measured in a child process the
+  producer starts for that alone (`workload/pixel/descriptor_process.py`,
+  running `workload/pixel/motion.py`): it is given each frame's grey plane
+  and four keypoints over a pipe and returns the descriptor's numbers; it
+  runs as the producer's user from the producer's image, opens no socket
+  and no file, keeps nothing of a run once it has ended, and ends with the
+  producer.
 - the **analysis** process: receives keypoints, descriptors and audio
   measurements from the producer over a local Unix socket and turns them
   into the readings the trainer consumes. Its code is not published (it is
@@ -538,6 +544,25 @@ after, to the end of the session. The masseuse reads `decided` to choose
 which of the two detectors in `events` it acts on (`onsetEnd` for a woman,
 `peak` otherwise) and keeps its default while `decided` is `null`; the
 block's constants are `ready.wearer` (above).
+From bundle 2026.12.09-1 the body also carries `rateReadable` and
+`descriptorCoverage`. The contraction detector lays each `frame`'s
+descriptors at the frame's own time (`frame.atS`), so a frame whose
+descriptors did not arrive leaves its place in the series empty instead
+of closing it up, and it reads a rate only from a series that holds most
+of its frames. `rateReadable` is `null` until the detector's front end
+has had its first 45 s, then `true` while the series can be read and
+`false` while it cannot: too few of the trailing frames brought their
+descriptors, or the newest have stopped arriving. While it is `false` no
+onset is emitted (onsets already settled stand), `rhythmSnr` is `null`,
+and the rate and `rateConfidence` are 0 once the reading is
+`calibrationReady` and `null` before. `descriptorCoverage` is the share,
+0 to 1, of the trailing ninety seconds of frames (fewer at the start)
+whose descriptors arrived, `null` until `rateReadable` is not. A rate of 0 with
+`rateReadable` true is a body that is not contracting; with `rateReadable`
+false it is a body the detector could not read, and a consumer says that
+rather than showing a zero. From the same bundle `posture` and
+`positioning` are sampled at the newest `pose` row's time, not the newest
+`frame`'s; the fields from before keep their names and meanings.
 
 A lone-face session (`hello.views` is `["face"]`: a single front camera and
 its microphone, with no body view) is read from the face and the audio

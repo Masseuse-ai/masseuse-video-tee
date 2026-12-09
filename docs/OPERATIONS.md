@@ -152,6 +152,34 @@ behind the renderer's tick, and `overlayPublisherRestarts` says whether
 the process died. With `--overlay-renditions hi` (the default outside the
 image) the command is what it always was.
 
+The regional motion descriptors are measured in a process of the
+producer's own (`workload/pixel/descriptor_process.py`): the producer
+starts it at the warm-up, hands it each decided frame's luma and four
+keypoints over a pipe, and reads the numbers back; it has no socket, no
+file and no model, and goes when the producer does. It holds a frame for
+the length of the request that brought it; what it keeps for the next
+pair (the patches warped from the frame before) is dropped when a run
+ends and again when the next begins. The frames a pose row
+releases together travel together, and so does whatever piled up while
+the producer's thread waited its turn, so the stage's cost to the producer
+is one write and one read a batch. On `/statz`: `descriptors` is a frame's
+share of its batch's round trip and `descriptorsCompute` the child's own
+time for it (the first should stay near the second, well under the 33 ms
+of a frame); `descriptorsBatch` the last batch's frames;
+`descriptorsLagS` how far behind the newest decoded frame a frame's
+descriptors leave for the analysis (a few hundredths of a second);
+`descriptorsQueued` the frames waiting, of the queue's 36 (a little over a
+second: a stage that cannot keep up loses frames, `descriptorsDropped` and
+on the 6 fps grid `descriptorsDroppedGrid`, rather than run seconds behind
+the stream). `descriptorProcessRestarts` counts children replaced (one
+that died, or had a batch out for five seconds), and
+`descriptorProcessFallbacks` and `descriptorsInThread` the arithmetic gone
+back to the producer's own thread for want of a child, where it competes
+for the interpreter as it did before: a session that counts either is one
+to look at. `python workload/pixel/descriptor_bench.py` measures the stage
+by itself beside threads that do nothing but hold the interpreter, as a
+thread and as the process.
+
 The connector's tunnel gateway (`masseuse-camlink-gateway`, pinned in
 `camlink.lock`) has two relay listeners beside its WebSocket (8090) and its
 control API (8091), both loopback. The relay listener, `127.0.0.1:7441`,
