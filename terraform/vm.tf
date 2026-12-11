@@ -56,6 +56,8 @@ locals {
     # Attested with the rest of the environment: the trainer's policy pins
     # the value, so this metadata cannot point a slot at another bucket.
     var.capture_bucket != "" ? { "tee-env-TEE_CAPTURE_BUCKET" = var.capture_bucket } : {},
+    var.idle_exit_s != null ? { "tee-env-TEE_IDLE_EXIT_S" = tostring(var.idle_exit_s) } : {},
+    var.boot_idle_s != null ? { "tee-env-TEE_BOOT_IDLE_S" = tostring(var.boot_idle_s) } : {},
     var.debug_mode ? {
       # Debug: stdout to Cloud Logging + serial and memory metrics. No
       # tee-restart-policy (production image only). On this image the
