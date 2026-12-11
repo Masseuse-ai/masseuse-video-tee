@@ -614,6 +614,7 @@ class Record:
         self.runs: list[dict] = []
         self._runs_lock = threading.Lock()
         self._hello_written = False
+        self.closing = False
         self.closed = False
         self._closed_result: dict = {}
         self._closing = threading.Lock()
@@ -688,7 +689,7 @@ class Record:
         (the session's next production run) changes nothing and is False.
         Nothing run-specific belongs here: that is run_hello's."""
         with self._runs_lock:
-            if self._hello_written or self.closed:
+            if self._hello_written or self.closed or self.closing:
                 return False
             self._hello_written = True
         body = {
@@ -752,7 +753,7 @@ class Record:
             run["endedWallS"] = ended
         state = {**self.snapshot(), "runId": run_id, "endedWallS": ended,
                  "closed": False}
-        if summary is not None and not self.closed:
+        if summary is not None and not self.closed and not self.closing:
             self._file(f"runs/{run_id}/summary.json", {
                 **summary, "runId": run_id,
                 "startedWallS": run.get("startedWallS"),
@@ -837,27 +838,35 @@ class Record:
         """The lease's end: every open part closed and queued, summary.json
         written (the record's counts, its runs, and `summary`'s own
         fields: `ended` says why), the uploader drained (bounded).
-        Idempotent; the second call returns the first's result."""
+        Idempotent; a concurrent caller blocks on `_closing` until the drain
+        finishes and then receives the first call's result."""
         with self._closing:
             if self.closed:
                 return self._closed_result
-            self.closed = True
+            self.closing = True
             self._stop.set()
-            for stream in self.streams.values():
-                stream.close()
-            if summary is not None:
-                self._file("summary.json", {
-                    **summary,
-                    "record": {**self.snapshot(), "endedWallS": round(self.clock(), 3)},
-                })
-            drained = self.uploader.close(timeout_s)
-            result = self.snapshot()
-            result["drained"] = drained
-            result["closed"] = True
-            if self.telemetry:
-                self.telemetry.gauge("recordPartsQueued", float(self.uploader.queue.qsize()))
-            self._closed_result = result
-            return result
+            try:
+                for stream in self.streams.values():
+                    stream.close()
+                if summary is not None:
+                    self._file("summary.json", {
+                        **summary,
+                        "record": {**self.snapshot(), "endedWallS": round(self.clock(), 3)},
+                    })
+                drained = self.uploader.close(timeout_s)
+                result = self.snapshot()
+                result["drained"] = drained
+                result["closed"] = True
+                if self.telemetry:
+                    self.telemetry.gauge("recordPartsQueued", float(self.uploader.queue.qsize()))
+                self._closed_result = result
+                self.closed = True
+                return result
+            except Exception:
+                self.closed = True
+                raise
+            finally:
+                self.closing = False
 
     def flush(self, timeout_s: float = 10.0) -> dict:
         """The SIGTERM path: close now with what there is, no summary
@@ -873,13 +882,14 @@ class RecordKeeper:
     lease's, opened by the first of them and closed when the lease ends
     (`/stop`, `/teardown`, the idle exit, a SIGTERM) or another session's
     lease replaces it. `open()` hands the same Record to every run under
-    the same bucket and prefix; `close_all()` ends what is open, bounded,
-    and is idempotent.
+    the same bucket and prefix; `close_all()` ends what is open (and waits
+    for any close already in progress), bounded, and is idempotent.
     """
 
     def __init__(self, log=print):
         self.log = log
         self._records: dict[tuple[str, str], Record] = {}
+        self._closing_records: set[Record] = set()
         self._lock = threading.Lock()
 
     def open(self, bucket: str, prefix: str, factory) -> Record:
@@ -887,8 +897,10 @@ class RecordKeeper:
         key = (bucket, prefix.strip("/"))
         with self._lock:
             record = self._records.get(key)
-            if record is not None and not record.closed:
+            if record is not None and not record.closed and not record.closing:
                 return record
+            if record is not None and not record.closed:
+                self._closing_records.add(record)
             record = factory()
             self._records[key] = record
             return record
@@ -899,7 +911,16 @@ class RecordKeeper:
 
     def open_records(self) -> list[Record]:
         with self._lock:
-            return [record for record in self._records.values() if not record.closed]
+            seen: list[Record] = []
+            for record in self._records.values():
+                if not record.closed:
+                    seen.append(record)
+            for record in list(self._closing_records):
+                if record.closed:
+                    self._closing_records.discard(record)
+                elif record not in seen:
+                    seen.append(record)
+            return seen
 
     def close(self, bucket: str, prefix: str, ended: str,
               timeout_s: float = CLOSE_TIMEOUT_S) -> dict | None:
@@ -912,15 +933,18 @@ class RecordKeeper:
     def close_all(self, ended: str, timeout_s: float = CLOSE_TIMEOUT_S,
                   keep: tuple[str, str] | None = None) -> list[dict]:
         """Close every open record but `keep` (the (bucket, prefix) a new
-        lease names), each bounded by `timeout_s`."""
+        lease names), waiting for any close already under way, each bounded
+        by `timeout_s`."""
         results = []
+        keep_key = (keep[0], keep[1].strip("/")) if keep is not None else None
         for record in self.open_records():
-            if keep is not None and (record.bucket, record.prefix) == (keep[0], keep[1].strip("/")):
+            if keep_key is not None and (record.bucket, record.prefix) == keep_key and not record.closing:
                 continue
             results.append(self._close(record, ended, timeout_s))
         with self._lock:
             for key in [k for k, r in self._records.items() if r.closed]:
                 del self._records[key]
+            self._closing_records = {r for r in self._closing_records if not r.closed}
         return results
 
     def _close(self, record: Record, ended: str, timeout_s: float) -> dict:

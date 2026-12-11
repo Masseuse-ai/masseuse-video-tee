@@ -195,6 +195,18 @@ variable "any_page_origin" {
   default     = true
 }
 
+variable "idle_exit_s" {
+  description = "How long a slot stays up with no lease after teardown before the enclave exits and the VM powers off (TEE_IDLE_EXIT_S); null keeps the image's 60 s default."
+  type        = number
+  default     = 20
+}
+
+variable "boot_idle_s" {
+  description = "How long a freshly booted slot stays up with no lease before the enclave exits and the VM powers off (TEE_BOOT_IDLE_S); null keeps the image's 300 s default."
+  type        = number
+  default     = 90
+}
+
 variable "trainer_invoker_service_accounts" {
   description = "The trainer's runtime service account(s): the only callers of the slot's control routes."
   type        = list(string)

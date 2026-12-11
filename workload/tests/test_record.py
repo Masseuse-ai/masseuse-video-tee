@@ -879,3 +879,63 @@ def test_sigterm_flushes_the_running_sessions_record(monkeypatch):
     with pytest.raises(SystemExit):
         handler(signal.SIGTERM, None)
     assert flushed == [3.0]
+
+
+def test_closing_exit_waits_for_a_background_close_to_drain_uploads(tmp_path):
+    """A /teardown starts `close_in_background` and schedules `closing_exit`.
+    Even when the exit fires immediately (mode=now or a short drain),
+    `close_all()` must block until the background close finishes draining the
+    uploader rather than returning early and letting os._exit cut uploads off."""
+    upload_started = threading.Event()
+    release_upload = threading.Event()
+
+    class GatedGcs(FakeGcs):
+        def bucket(self, name):
+            inner = super().bucket(name)
+
+            class GatedBucket:
+                def blob(self, object_name):
+                    blob = inner.blob(object_name)
+
+                    class GatedBlob:
+                        def upload_from_filename(self, path, content_type=None,
+                                                 if_generation_match=None):
+                            if object_name.endswith("summary.json"):
+                                upload_started.set()
+                                assert release_upload.wait(5.0), "test timed out"
+                            return blob.upload_from_filename(
+                                path, content_type=content_type,
+                                if_generation_match=if_generation_match)
+
+                    return GatedBlob()
+
+            return GatedBucket()
+
+    gcs = GatedGcs()
+    clock = Clock()
+    keeper = record_module.RecordKeeper(log=lambda *a, **k: None)
+    record = keeper.open(BUCKET, PREFIX, lambda: Record(
+        tmp_path / "rec", BUCKET, PREFIX, "s", clock=clock, client_factory=lambda: gcs))
+    record.append("posts", {"atS": 1.0})
+
+    bg = keeper.close_in_background("teardown", timeout_s=5.0)
+    assert upload_started.wait(5.0), "background close should start uploading summary.json"
+    assert record.closing is True and record.closed is False
+    assert keeper.open_records() == [record]
+
+    exits = []
+    exit_ = producer.closing_exit(keeper, exit_impl=exits.append, close_s=5.0)
+    exit_thread = threading.Thread(target=exit_, args=(0,), daemon=True)
+    exit_thread.start()
+    time.sleep(0.1)
+    assert exits == [], "closing_exit must wait while background upload is in flight"
+
+    release_upload.set()
+    bg.join(5.0)
+    exit_thread.join(5.0)
+    assert exits == [0]
+    assert record.closed is True and record.closing is False
+    assert keeper.open_records() == []
+    assert f"{PREFIX}/summary.json" in gcs.objects
+    assert f"{PREFIX}/posts/part-20260915T051230Z.jsonl.gz" in gcs.objects
+    assert json.loads(gcs.objects[f"{PREFIX}/summary.json"][0])["ended"] == "teardown"
