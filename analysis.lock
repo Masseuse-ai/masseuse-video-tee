@@ -5,6 +5,6 @@
 # This file is copied into the image, so the attested image digest fixes
 # which bundle may run. The bundle's source is not published; its bytes are
 # pinned here and its inputs and outputs are the protocol document's.
-version=2026.12.09-1
-object=analysis/analysis-2026.12.09-1.tar.zst
-sha256=e494701715ef5a5512e6432b75aa1bc5fa223e3c322db2ba81eee743ab459c2b
+version=2026.12.12-1
+object=analysis/analysis-2026.12.12-1.tar.zst
+sha256=c5cfb60d367c486bebcc99f5461b7d6d0090b71342b0f52878ddc0031aac419a

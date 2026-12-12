@@ -563,6 +563,20 @@ false it is a body the detector could not read, and a consumer says that
 rather than showing a zero. From the same bundle `posture` and
 `positioning` are sampled at the newest `pose` row's time, not the newest
 `frame`'s; the fields from before keep their names and meanings.
+From bundle 2026.12.12-1 the contraction detector follows the rhythm from
+one channel of the descriptors to another: when the channel it reads has
+shown no rhythm for more than ten seconds and another shows one at twice
+the gate (where `rateConfidence` would read 1), it reads that channel
+from then on, moving at most once a minute. `rhythmSnr` and
+`rateConfidence` are of the channel it reads at the reading, and the
+`gauges` count `modeSwitches` rises with each move; the fields keep their
+names and meanings, and a rate of 0 means what it meant. From the same
+bundle (`face/v7`) the reading's `face` object no longer carries one of
+its indices, nor the two clocks that were kept for it; the fields that
+remain keep their names, meanings and values, and `hazard` and the
+`events` block are computed as before. And a vocalization the analysis
+accepted twice, as a span of its own and again inside a longer one, is
+counted once in the reading (`vocal`, below).
 
 A lone-face session (`hello.views` is `["face"]`: a single front camera and
 its microphone, with no body view) is read from the face and the audio
@@ -673,7 +687,13 @@ the type it named (`type`, beside the classifier's `topLabel`) and its
 probability per type class (`typeProbs`); `rejected` joins the verdicts
 (the head scored the span under its threshold and neither the type head
 nor the classifier's top label called it breath; a span under the
-threshold that is breath by either stays `breathing`). Everything in `row` is a
+threshold that is breath by either stays `breathing`). A `decision` from
+bundle 2026.12.12-1 on also carries `repeatOf`: `null` for a sound of its
+own, or, for an accepted span that shares more than half of the shorter
+of the two with a sound the reading already counts, that sound's bounds
+(`[startS, endS]`); such a span is judged and recorded as any other and
+adds nothing to the reading's counts, and the share is named in
+`ready.vocal` with the other thresholds. Everything in `row` is a
 number, a label name or a timestamp, derived from the `audio` and
 `segment` messages above; no sample is anywhere near it. The producer appends each row to the session
 record's `vocal/` stream (`workload/producer/record.py`) and does not emit
